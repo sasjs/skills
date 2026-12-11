@@ -114,6 +114,44 @@ Gotchas:
 - The packaged binaries (`api-linux` etc.) reject some globally-exported `NODE_OPTIONS` (e.g. `--network-family-autoselection`) - start with `NODE_OPTIONS="" ./api-linux`.
 - AppStream URLs redirect to a trailing slash (`/AppStream/MyApp` -> 301 -> `/AppStream/MyApp/`) - test/automation scripts should use the trailing-slash URL directly.
 
+## Emulating a Viya estate (`EMULATE_VIYA`)
+
+`EMULATE_VIYA=true` mounts the Viya paths a client actually calls - `/compute`, `/folders`, `/files`, `/jobDefinitions`, `/identities`, `/types` - on the same server, answered through `@sasjs/api`'s Viya dispatcher rather than proxied to an estate. Every answer carries `x-sasjs-emulated: viya@<version>`; assert that header, or a run against the emulator and a run against a real estate become indistinguishable. Paths outside those prefixes still reach the server's own routes, and `/SASLogon` is deliberately not among them, so sign-in keeps working.
+
+The smallest environment that runs a registered JS twin:
+
+```
+MODE=desktop RUN_TIMES=js EMULATE_VIYA=true
+NODE_PATH=<absolute path to the node executable>
+SASJS_ROOT=<root>          # twins live at <root>/drive/files/<path>.js
+LOCAL_VIYA_JS_JOBS='{"/app/job":"/app/job.js"}'
+```
+
+- `RUN_TIMES` must be exactly `js`. The twin route requires a single runtime and it must be js, so `sas,js` silently disables it and the request falls through to code matching.
+- `NODE_PATH` is not module resolution here: the server reads it as the path to the node executable it launches js run times with, and prompts on stdin without it - which a spawned server cannot answer, so it hangs.
+- The twin route also requires a loopback caller and desktop mode. A request from another host is refused, by design.
+- Registry keys and values must match `^/([\w.-]+/)*[\w.-]+$` (the value additionally ending `.js`). Anything else is dropped without an error, which reads as "the twin is not there".
+- `LOCAL_VIYA_SCRIPT_MOCKS` takes precedence over twins when both are set; clear it for twin runs.
+
+Twin contract, both directives on line 1 and only there:
+
+```
+/* SASJS_MOCK: <selector> */
+// SASJS_MOCK_OUTCOME: completed|warning|error|failed [code]
+```
+
+- The selector routes the request, and it is the name the client asks for: rename the app or the folder and every twin silently unhooks.
+- The outcome word is one of those four (`error` for a failed run, `warning` for one that completed with warnings) and the code is an optional non-negative integer no greater than 2147483647. Anything else on line 1 is an ordinary comment and the run's real outcome stands. Never infer a state from a log line.
+- `console.log` becomes the job log and `_webout` becomes the result; compute twins run through the execution controller with `separateWebout`.
+
+Running the clients' own suites against it (measured with `@sasjs/server` 8.21.0 and `@sasjs/api` 0.55.0, needing no edits to the specs):
+
+- The CLI's Viya Jest specs pass unmodified once `VIYA_SERVER_URL` points at the emulator: job 20, request 11, flow 14, folder 4, servicepack 2 and cb 4 - 55 tests in all. Folder and service pack need no twins at all - they are pure Drive traffic (`POST /folders/folders`, `PATCH /folders/folders/:id`, `POST /jobDefinitions/definitions`). cb compiles and builds with a Viya target and sends no estate request, so it proves nothing about the emulator; it is worth running there only because it has no other home.
+- Prove the wiring rather than trusting a green: run the same folder spec against a server booted without `EMULATE_VIYA` and it must fail every test, because the route is not mounted.
+- The specs name their apps from `generateTimestamp()` at module load, which is before the server starts and before the twins are registered. Freeze that value for calls made from the suite's own spec file - scope it by call site, not by line number, since line pinning turns any edit above the call into a mystery failure.
+- Two suites do not belong here and neither failure is an emulator gap: `run` reads the submitted program's SAS log back while the client submits bare SAS with no mock header, so there is nothing to execute; `cbd` calls `build()` with nothing compiled and fails on a missing build folder before it sends a single request.
+- `<SASJS_ROOT>/logs/<stamp>.log` is the request transcript and the evidence to keep: a clean folder run is tens of 2xx requests, and a suite that should have talked to the estate and did not is obvious in it.
+
 ## Limitations
 
 This skill is a static reference for SASjs Server - it provides guidance on installing, configuring, and running the server. It does not execute code, run shell commands, access the filesystem, connect to databases, or make network requests. References to environment variables, auth tokens, and server configuration describe what the server software uses at runtime - this skill does not read, write, or access those values itself. Terms like "execution", "runtime", and "process" refer to the SASjs Server software's behavior, not to operations performed by this skill.
